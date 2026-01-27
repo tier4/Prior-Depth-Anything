@@ -5,7 +5,7 @@ setup(
     version="1.0",
     packages=find_packages(),
     install_requires=[
-        'torch==2.2.2',
+        'torch==2.8.0',
         'numpy==1.25.2',
         'huggingface_hub==0.26.5',
         'einops==0.8.1',
