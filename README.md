@@ -54,6 +54,14 @@ The model supports xFormers memory efficient attention for faster inference. xFo
 pip install xformers==0.0.25.post1
 ```
 
+### Optional: torch_kdtree for Fast KNN
+For faster KNN operations during depth alignment, you can install `torch_kdtree`. This provides GPU-accelerated KD-tree queries which can significantly speed up inference:
+```bash
+# Build from source (required for CUDA 12.x compatibility)
+pip install git+https://github.com/thomgrand/torch_kdtree.git
+```
+The model will automatically fall back to `torch_cluster` if `torch_kdtree` is not available.
+
 or you can install `Prior-Depth-Anything` as a package.
 ```bash
 pip install -e .

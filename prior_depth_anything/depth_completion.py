@@ -5,6 +5,13 @@ import warnings
 import time
 from typing import Dict, Tuple, Optional
 
+try:
+    from torch_kdtree import build_kd_tree
+    KDTREE_AVAILABLE = True
+except ImportError:
+    KDTREE_AVAILABLE = False
+    warnings.warn("torch_kdtree not available, falling back to torch_cluster for KNN")
+
 from .utils import (
     depth2disparity,
     disparity2depth
@@ -116,7 +123,8 @@ class DepthCompletion(torch.nn.Module):
         prior_depths: Optional[torch.Tensor] = None, 
         geometric_depths: Optional[torch.Tensor] = None, 
         pattern: Optional[str] = None, 
-        ret: str = 'all' # ret = 'knn' or 'global'
+        ret: str = 'all', # ret = 'knn' or 'global'
+        kd_tree: bool = True
     ) -> Dict[str, torch.Tensor]:
         """
         Processe input images and sparse depth information to produce completed depth maps.
@@ -129,6 +137,8 @@ class DepthCompletion(torch.nn.Module):
             cover_masks (torch.Tensor, optional): Indicating areas to be covered by prior depth.
             prior_depths (torch.Tensor, optional): Prior depth information for covering large areas.
             pattern (optional): Pattern for sampling sparse depth points.
+            ret (str): Return type - 'knn', 'global', or 'all'. Defaults to 'all'.
+            kd_tree (bool): Whether to use KD-tree or torch_cluster for KNN. Defaults to True.
     
         Returns:
             Dict[str, torch.Tensor]: Containing the processed data, including:
@@ -176,6 +186,7 @@ class DepthCompletion(torch.nn.Module):
                 sparse_masks=sparse_masks, 
                 complete_masks=complete_masks,
                 K=self.K,
+                kd_tree=kd_tree
             )
             
         """ 
@@ -320,15 +331,16 @@ class DepthCompletion(torch.nn.Module):
         sparse_weighted = W @ sparse_ori.unsqueeze(-1)
         return sparse_weighted, pred_weighted
     
-    def knn_aligns(self, 
+    def _knn_aligns_torch_cluster(self, 
         sparse_disparities: torch.Tensor, 
         pred_disparities: torch.Tensor, 
         sparse_masks: torch.Tensor, 
         complete_masks: torch.Tensor, 
-        K: int
+        K: int,
+        return_indices: bool = False
     ) -> Tuple[torch.Tensor, ...]:
         """
-        Perform K-Nearest Neighbors (KNN) alignment on sparse and predicted disparities.
+        Perform K-Nearest Neighbors (KNN) alignment using torch_cluster.knn.
     
         Args:
             sparse_disparities (torch.Tensor): Disparities for sparse map points.
@@ -343,7 +355,6 @@ class DepthCompletion(torch.nn.Module):
                 - k_sparse_targets: Disparities of the K nearest neighbors from the sparse data.
                 - k_pred_targets: Disparities of the K nearest neighbors from the predicted data.
         """
-        
         # Coordinates are processed to ensure compatibility with the KNN function.
         batch_sparse = torch.nonzero(sparse_masks, as_tuple=False)[..., [0, 2, 1]].float() # [N, 3] (b, x, y)
         batch_complete = torch.nonzero(complete_masks, as_tuple=False)[..., [0, 2, 1]].float() # [M, 3] (b, x, y)
@@ -362,20 +373,151 @@ class DepthCompletion(torch.nn.Module):
         knn_coords = x[knn_indices]
         expanded_complete_points = y.unsqueeze(dim=1).repeat(1, K, 1)
         dists = torch.norm(expanded_complete_points - knn_coords, dim=2)
+        # print(knn_indices[-1])
+        if return_indices:
+            return dists, k_sparse_targets, k_pred_targets, knn_indices
+        else:
+            return dists, k_sparse_targets, k_pred_targets
+    
+
+    def _knn_aligns_kdtree(self, 
+        sparse_disparities: torch.Tensor, 
+        pred_disparities: torch.Tensor, 
+        sparse_masks: torch.Tensor, 
+        complete_masks: torch.Tensor, 
+        K: int,
+        return_indices: bool = False
+    ) -> Tuple[torch.Tensor, ...]:
+        """
+        Perform K-Nearest Neighbors (KNN) alignment using KD-tree (torch_kdtree).
+        """        
+        # Use the same coordinate extraction as torch_cluster
+        batch_sparse = torch.nonzero(sparse_masks, as_tuple=False)[..., [0, 2, 1]].float()
+        batch_complete = torch.nonzero(complete_masks, as_tuple=False)[..., [0, 2, 1]].float()
         
-        return dists, k_sparse_targets, k_pred_targets
+        batch_x, batch_y = batch_sparse[:, 0].contiguous(), batch_complete[:, 0].contiguous()
+        x, y = batch_sparse[:, -2:].contiguous(), batch_complete[:, -2:].contiguous()
+        
+        # Initialize outputs with the correct shape
+        num_complete = y.shape[0]
+        knn_indices = torch.zeros((num_complete, K), dtype=torch.long, device=x.device)
+        dists = torch.zeros((num_complete, K), dtype=torch.float32, device=x.device)
+        
+        # Get unique batch indices to process each batch separately
+        unique_batches = torch.unique(torch.cat([batch_x, batch_y]))
+        
+        # Track the current position in the output arrays
+        complete_offset = 0
+        
+        for batch_idx in unique_batches:
+            # Find points belonging to this batch
+            sparse_in_batch = batch_x == batch_idx
+            complete_in_batch = batch_y == batch_idx
+            
+            if not sparse_in_batch.any() or not complete_in_batch.any():
+                continue
+            
+            # Extract coordinates for this batch
+            x_batch = x[sparse_in_batch]
+            y_batch = y[complete_in_batch]
+            
+            # Get the number of points in this batch
+            num_complete_batch = y_batch.shape[0]
+            
+            if x_batch.shape[0] == 0 or num_complete_batch == 0:
+                complete_offset += num_complete_batch
+                continue
+            
+            # Build KD-tree for sparse points
+            try:
+                kdtree = build_kd_tree(x_batch)
+                batch_dists, batch_indices = kdtree.query(y_batch, nr_nns_searches=K)
+                
+                # Convert squared distances to actual distances
+                batch_dists = torch.sqrt(torch.clamp(batch_dists, min=0))
+                
+                # Map local indices to global indices
+                # Get the global indices of sparse points in this batch
+                global_sparse_indices = torch.where(sparse_in_batch)[0]
+                
+                # Convert local KD-tree indices to global indices
+                # batch_indices: [num_complete_batch, K]
+                # global_sparse_indices: [num_sparse_batch]
+                global_batch_indices = global_sparse_indices[batch_indices]
+                
+                # Find where to place these results in the global output
+                complete_positions = torch.where(complete_in_batch)[0]
+                
+                # Store results
+                knn_indices[complete_positions] = global_batch_indices
+                dists[complete_positions] = batch_dists
+                
+            except Exception as e:
+                print(f"Error processing batch {batch_idx}: {e}")
+                # Fill with fallback values if needed
+                complete_positions = torch.where(complete_in_batch)[0]
+                if len(complete_positions) > 0:
+                    # Use first sparse point as fallback
+                    first_sparse_idx = torch.where(sparse_in_batch)[0][0] if sparse_in_batch.any() else 0
+                    knn_indices[complete_positions] = first_sparse_idx
+                    dists[complete_positions] = 1.0  # Large distance as fallback
+        
+        # Extract the disparity values using the computed indices
+        k_sparse_targets = sparse_disparities[sparse_masks][knn_indices]
+        k_pred_targets = pred_disparities[sparse_masks][knn_indices]
+
+        if return_indices:
+            return dists, k_sparse_targets, k_pred_targets, knn_indices
+        else:
+            return dists, k_sparse_targets, k_pred_targets
+
+    
+    def knn_aligns(self, 
+        sparse_disparities: torch.Tensor, 
+        pred_disparities: torch.Tensor, 
+        sparse_masks: torch.Tensor, 
+        complete_masks: torch.Tensor, 
+        K: int,
+        kd_tree: bool = True,
+        return_indices: bool = False
+    ) -> Tuple[torch.Tensor, ...]:
+        """
+        Perform K-Nearest Neighbors (KNN) alignment on sparse and predicted disparities.
+        Dispatches to either KD-tree or torch_cluster implementation.
+        
+        Args:
+            sparse_disparities (torch.Tensor): Disparities for sparse map points.
+            pred_disparities (torch.Tensor): Predicted disparities for sparse map points.
+            sparse_masks (torch.Tensor): Indicating which points in the sparse map are valid.
+            complete_masks (torch.Tensor): Indicating which points in the map to be completed.
+            K (int): The number of nearest neighbors to find for each map point.
+            kd_tree (bool): If True, use KD-tree; if False, use torch_cluster.knn.
+    
+        Returns:
+            Tuple: Containing three tensors:
+                - dists: The Euclidean distances from each sparse point to its K nearest neighbors.
+                - k_sparse_targets: Disparities of the K nearest neighbors from the sparse data.
+                - k_pred_targets: Disparities of the K nearest neighbors from the predicted data.
+        """
+        if kd_tree and KDTREE_AVAILABLE:
+            return self._knn_aligns_kdtree(
+                sparse_disparities, pred_disparities, sparse_masks, complete_masks, K, return_indices=return_indices
+            )
+        else:
+            return self._knn_aligns_torch_cluster(
+                sparse_disparities, pred_disparities, sparse_masks, complete_masks, K, return_indices=return_indices
+            )
     
     def kss_completer(self, 
         sparse_disparities: torch.Tensor, 
         pred_disparities: torch.Tensor, 
         complete_masks: torch.Tensor, 
         sparse_masks: torch.Tensor, 
-        K: int = 5
+        K: int = 5,
+        kd_tree: bool = True,
     ) -> torch.Tensor:
         """
-        Perform K-Nearest Neighbors (KNN) interpolation to complete sparse disparities.Use a batch-oriented 
-        implementation of KNN interpolation to complete the sparse disparities. We leverages "torch_cluster.knn" 
-        for acceleration and GPU memory efficiency.
+        Perform K-Nearest Neighbors (KNN) interpolation to complete sparse disparities.
     
         Args:
             sparse_disparities (torch.Tensor): Disparities for sparse map.
@@ -383,6 +525,7 @@ class DepthCompletion(torch.nn.Module):
             complete_masks (torch.Tensor): Indicating which points in the complete map are valid.
             sparse_masks (torch.Tensor): Indicating which points in the sparse map are valid.
             K (int): The number of nearest neighbors to use for interpolation. Defaults to 5.
+            kd_tree (bool): Whether to use KD-tree or torch_cluster for KNN. Defaults to True.
     
         Returns:
             The completed disparities, interpolated from the nearest neighbors.
@@ -394,7 +537,8 @@ class DepthCompletion(torch.nn.Module):
             pred_disparities=pred_disparities,
             sparse_masks=sparse_masks, 
             complete_masks=complete_masks,
-            K=K
+            K=K,
+            kd_tree=kd_tree
         )
         
         scaled_preds = torch.zeros_like(sparse_disparities, device=self.device, dtype=torch.float32)

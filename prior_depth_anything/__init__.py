@@ -107,7 +107,8 @@ class PriorDepthAnything(nn.Module):
             cover_masks: torch.Tensor = None, 
             prior_depths: torch.Tensor = None, 
             geometric_depths: torch.Tensor = None, 
-            pattern: Optional[str] = None
+            pattern: Optional[str] = None,
+            kd_tree: bool = True
         ):
         """ To facilitate further research, we batchify the forward process. """
         ##### Coarse stage. #####
@@ -118,7 +119,8 @@ class PriorDepthAnything(nn.Module):
             cover_masks=cover_masks, 
             prior_depths=prior_depths, 
             pattern=pattern,
-            geometric_depths=geometric_depths
+            geometric_depths=geometric_depths,
+            kd_tree=kd_tree
         )
         
         # knn-aligned depths
@@ -249,7 +251,8 @@ class PriorDepthAnything(nn.Module):
         double_global: bool = False, 
         prior_cover: bool = False, 
         visualize: bool = False,
-        down_fill_mode: str = 'linear'
+        down_fill_mode: str = 'linear',
+        kd_tree: bool = True
     ) -> torch.Tensor:
         """ Perform inference. Return the refined/completed depth.
         
@@ -266,7 +269,8 @@ class PriorDepthAnything(nn.Module):
             pattern: The mode of prior-based additional sampling. It could be None.
             double_global: Whether to condition with two estimated depths or estimated + knn-map.
             prior_cover: Whether to keep all prior areas in knn-map, it functions when 'pattern' is not None.
-            visualize: Save results. 
+            visualize: Save results.
+            kd_tree: Whether to use KD-tree or torch_cluster for KNN. Defaults to True. 
             
             
             Example1:
@@ -318,7 +322,8 @@ class PriorDepthAnything(nn.Module):
             sparse_masks=sparse_mask, 
             cover_masks=cover_mask, 
             pattern=pattern,
-            geometric_depths=geometric_depth
+            geometric_depths=geometric_depth,
+            kd_tree=kd_tree
         ) # (B, 1, H, W)
         
         ### Visualize the results.
