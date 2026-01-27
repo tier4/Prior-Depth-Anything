@@ -46,6 +46,14 @@ Then, install the dependencies with the following command. If you encounter the 
 ```bash
 pip install -r requirements.txt
 ```
+
+### Optional: xFormers for Flash Attention
+The model supports xFormers memory efficient attention for faster inference. xFormers is included in requirements.txt and will be automatically used when available. If you encounter version conflicts, you can install a compatible version:
+```bash
+# For PyTorch 2.2.2 with CUDA 12.1
+pip install xformers==0.0.25.post1
+```
+
 or you can install `Prior-Depth-Anything` as a package.
 ```bash
 pip install -e .

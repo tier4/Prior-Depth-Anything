@@ -8,3 +8,4 @@ opencv-python==4.10.0.84
 torch_cluster==1.6.3
 safetensors==0.4.5
 matplotlib==3.9.3
+xformers==0.0.25.post1
