@@ -9,7 +9,7 @@ setup(
         'numpy==1.25.2',
         'huggingface_hub==0.26.5',
         'einops==0.8.1',
-        'Pillow==11.0.0',
+        'Pillow==12.1.1',
         'torchvision==0.17.2',
         'opencv-python==4.10.0.84',
         'torch_cluster==1.6.3',
